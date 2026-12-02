@@ -11,9 +11,10 @@ series:
 
 # 论文解读⑭：Video Models Are In-Context Learners——视频生成模型，也是上下文学习者
 
-> 论文：《Video models are in-context learners》
+> 论文：《Video models are in-context learners》（arXiv:2611.40122）
 > 作者：Andreas Hochlehnert、Thaddäus Wiedemer、Paul Hayes、Thomas Kipf、Been Kim、Robert Geirhos（Google DeepMind）
-> 发布：2026 年 11 月 29 日（arXiv）
+> 发布：2026 年 11 月 29 日（arXiv，v1）
+> 项目页：https://video-in-context-learning.github.io/
 > 一句话：拿通用生成式视频模型（Gemini Omni 1.1、Seedance 2.5）**原封不动**地做上下文学习，无需任何权重更新、适配器或架构改动——错误率随示例数量系统性下降，且与 best-of-N 采样「超加性」协同。
 
 ---
@@ -35,6 +36,37 @@ series:
 
 实验设计非常「LLM 式」：构造**时空提示格式**（spatiotemporal prompt formats）——把「示例 + 待作答输入」以视频/图像序列的形式在空间上并排、在时间上串联，交给纯视频模型去「接着生成」。要求模型生成的视频本身就包含任务答案（例如按照示例的映射规则，对给定输入生成对应输出帧）。
 
+### 受控任务：Chromatic Scramble v1（排除「任务见过」的混淆）
+
+为了证明 ICL 不是「模型在训练数据里见过这个任务」，作者从零构造了一个合成变换：把输入图像的 RGB 三通道做**交换 + 取反 + 循环移位**：
+
+$$
+r_{\text{new}}=255-b,\quad g_{\text{new}}=g,\quad b_{\text{new}}=\bmod((r+128),256)
+$$
+
+红通道取**原蓝通道的反色**，绿通道不变，蓝通道是原红通道的 180° 色相位移。这一规则在文本里写死、且 0-shot 提示词给了完整描述——但 Omni 1.1 在 0-shot 下几乎不应用任何变换（错误率 ≈ 100% 恒等基线）；给 1 个示例后错误率断崖式下降，幂律拟合解释了 86% 的方差，p 值显著拒绝「示例无效」的平坦线假设。这是「ICL 真实发生」的最硬证据。
+
+### 提示格式设计空间：4 种交互模式 × 3 种跨示例打包 × 3 种示例内打包
+
+LLM 的 ICL 提示就是「示例按顺序排」，但视频模型允许在**空间、时间、多文件**三个维度任意布置上下文。论文系统性地扫了三个维度：
+
+- **交互模式**：编辑（edit 现有视频）/ 修补（inpaint 霓黄色区域）/ 延伸（extend 追加片段）/ 从头生成（generate 新视频）
+- **跨示例打包**：多示例作为**独立文件** / **空间拼成网格**（query 在右下格）/ **时间串联成一段视频**（query 是尾段）
+- **示例内部打包**：只给 **output-only**（只有答案，没有输入）/ 输入-输出对作为独立文件 / 空间并排 / 时间先后
+
+结论出乎意料地鲁棒：在 Chromatic Scramble v1 的 I2I 与 V2V 上，1-shot 在 **31/32** 种 I2I 配置中降低错误；即使 0-shot 提示已完整写出规则，模型仍以「看不见例子就做不对」——**单个 output-only 示例（甚至不需要给输入！）几乎和完整输入-输出对一样有效**，说明视觉示例主要作用在「锚定输出分布与执行约定」上（对应 LLM 文献中的 task recognition）。而 4-shot 相对 1-shot 在 28/32 种 I2I 与 20/32 种 V2V 配置中继续下降（对应 task learning）；在紧密拼接的网格格式里，示例之间会互相干扰（模型混搭多个示例的元素），出现 U 型曲线——与 LLM 长上下文 ICL 的观察一致。
+
+### 评估任务：4 个视觉任务 + 4 个推理任务
+
+- **计算机视觉**：表面法线估计（MPI Sintel，RGB 编码法线图）、单目深度估计（同一数据集，Viridis 编码深度图）、人体姿态估计（EMDB 1，12 关节点跟踪）、视频物体分割（DAVIS 2017 半监督协议，仅 k=1：以首帧 mask 为唯一示例）
+- **视觉推理**：迷宫求解（9×9 树篱迷宫，路径 IoU）、物理模拟（VPCT-blender 渲染，判断球落入三容器之一）、视觉推理（VBVR-Pro 的 50 个任务，规则化验证器）、元胞自动机（5 条合成规则、7 步 rollout、9×16 网格）
+
+在表面法线/深度/姿态这类「输出约定必须靠示例指定」的任务上收益最显著；VBVR-Pro 这类「规则已在文本写清」的任务上增益较小（部分曲线 k=5 时 95% CI 仍与 0-shot 重叠），且推理任务普遍出现 U 型缩放——这也提示视频 ICL 的作用主要是「看清输出约定」而非「凭空新增能力」。
+
+### 另一种 ICL 形态：likelihood scoring（Wan 2.1 上 99.49%）
+
+论文还顺带演示了 few-shot 之外更广义的 ICL——**似然打分**：给定上下文前缀，从一组固定候选中选出「最可能延续」的那个（Lampinen et al. 的定义）。作者在开源模型 Wan 2.1 上做了三分类任务——判断三组相机机位中哪一个是给定场景最可能的延续——准确率高达 **99.49%（p<0.001）**。这说明视频 ICL 不只是「模仿式生成」，还包含「在候选间做选择」的判别式用法，为后续「视频模型做采样工具/验证器」打开了口子。
+
 三大发现：
 
 1. **示例带来真实增益**：在覆盖多个计算机视觉与推理任务、多种时空提示格式下，带上下文示例（few-shot）一致地超过零样本（zero-shot）——而且是「不需要任何训练」的纯推理时增益。
@@ -48,6 +80,8 @@ series:
 ### 1. 架构层面：两种完全不同的生成范式殊途同归
 
 Gemini Omni（自回归/多模态序列模型）与 Seedance（扩散/流匹配模型）属于**根本不同**的生成架构，却在 ICL 上表现出同样的行为。这说明「从示例中归纳模式」不是某一种特定架构（如自回归 next-token prediction）的特权，而可能是**大规模生成式训练本身的涌现属性**。这与 LLM 世界中「为什么扩散语言模型也有 ICL」的讨论遥相呼应——能力来自「大规模 × 生成目标」，而非某个具体 tokenizer。
+
+有意思的是两家各有侧重：Seedance 2.5 原则上支持比 Omni 1.1 更多的参考文件，但 Omni 1.1 在多数任务（法线、深度、迷宫、VPCT、VBVR-Pro、元胞自动机）上绝对误差更低、且随示例增加更稳定；Seedance 2.5 则更易在更高 k 值发生跨示例干扰（不过它 0-shot 常贴着 100% 恒等基线，所以 1-shot 的相对下降更猛，在 1-shot 视频分割上反超 Omni）。两家模型独立开发却殊途同归，这本身就是「ICL 是前沿视频模型的通用能力」的最强旁证。
 
 ### 2. 能力层面：视频模型正在逼近「通用视觉基础模型」的候选态
 
@@ -76,6 +110,8 @@ Gemini Omni（自回归/多模态序列模型）与 Seedance（扩散/流匹配�
 
 ## 参考资料
 
+- [论文原文（arXiv:2611.40122）](https://arxiv.org/abs/2611.40122)
+- [论文项目页（含交互式可视化）](https://video-in-context-learning.github.io/)
 - [Video models are in-context learners — Google DeepMind 官方页面](https://deepmind.google/research/publications/285811/)
 - [Video models are zero-shot learners and reasoners（姊妹篇，arXiv:2509.20328）](https://arxiv.org/abs/2509.20328)
 - Video In-context Learning（微软亚洲研究院，arXiv:2407.07356）
